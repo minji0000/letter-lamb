@@ -1,0 +1,42 @@
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import ts from 'typescript';
+const sqlite=new DatabaseSync(':memory:');
+sqlite.exec(fs.readFileSync('drizzle/0000_brief_human_torch.sql','utf8'));
+globalThis.__testDb={prepare(sql){return {bind(...args){const s=sqlite.prepare(sql);return {first:async()=>s.get(...args)??null,all:async()=>({results:s.all(...args)}),run:async()=>s.run(...args)};}};}};
+let src=fs.readFileSync('app/api/letters/route.ts','utf8').replace('import { env } from "cloudflare:workers";','const env={DB:globalThis.__testDb};');
+const js=ts.transpileModule(src,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;
+const {GET,POST}=await import('data:text/javascript;base64,'+Buffer.from(js).toString('base64'));
+async function req({body,cookie,link}={}){
+ const url='https://test.example/api/letters'+(link?'?link='+link:'');
+ const headers={};if(cookie)headers.cookie=cookie;
+ if(body){headers['content-type']='application/json';headers.origin='https://test.example';}
+ const r=await (body?POST:GET)(new Request(url,{method:body?'POST':'GET',headers,body:body?JSON.stringify(body):undefined}));
+ return {status:r.status,data:await r.json(),cookie:(r.headers.get('set-cookie')??'').split(';')[0]};
+}
+let owner=await req({body:{op:'signup',username:'owner_test',password:'test-only-pass-123',nickname:'주인'}});
+assert.equal(owner.status,200);assert.ok(owner.cookie);
+let other=await req({body:{op:'signup',username:'other_test',password:'test-only-pass-123',nickname:'다른 사람'}});
+assert.equal(other.status,200);
+let ownerInbox=(await req({cookie:owner.cookie})).data;
+let link=ownerInbox.account.link;
+assert.equal(ownerInbox.count,0);
+assert.equal((await req({link})).data.recipient.nickname,'주인');
+assert.equal((await req({body:{op:'send',link,sender:'',body:'비밀 쪽지'}})).status,200);
+ownerInbox=(await req({cookie:owner.cookie})).data;
+assert.equal(ownerInbox.count,1);assert.equal(ownerInbox.letters[0].body,'비밀 쪽지');assert.equal(ownerInbox.letters[0].sender,'익명');
+assert.equal((await req({cookie:other.cookie})).data.count,0);
+assert.deepEqual((await req()).data,{account:null});
+assert.equal((await req({link})).data.letters,undefined);
+let id=ownerInbox.letters[0].id;
+await req({cookie:other.cookie,body:{op:'delete',id}});
+assert.equal((await req({cookie:owner.cookie})).data.count,1);
+await req({cookie:owner.cookie,body:{op:'delete',id}});
+assert.equal((await req({cookie:owner.cookie})).data.count,0);
+assert.equal((await req({body:{op:'signup',username:'owner_test',password:'test-only-pass-123',nickname:'중복'}})).status,409);
+assert.equal((await req({body:{op:'login',username:'owner_test',password:'incorrect-password'}})).status,401);
+assert.equal((await req({body:{op:'login',username:'owner_test',password:'test-only-pass-123'}})).status,200);
+await req({cookie:owner.cookie,body:{op:'logout'}});
+assert.deepEqual((await req({cookie:owner.cookie})).data,{account:null});
+console.log('PASS: accounts, unique links, anonymous send, immediate owner read, anonymous/other user isolation, deletion authorization, duplicate ID, login, logout');
